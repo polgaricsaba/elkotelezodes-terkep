@@ -1,0 +1,12 @@
+node_modules/
+.next/
+.env.local
+next-env.d.ts
+tsconfig.tsbuildinfo
+
+# Dolgozói adatot tartalmazó fájlok — soha ne kerüljenek a repóba
+*.xlsx
+seed_sample_*.sql
+
+.vercel
+.env*

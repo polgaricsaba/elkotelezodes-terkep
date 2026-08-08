@@ -1,0 +1,36 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  background: #2e332a;
+  color: #edeae0;
+  overscroll-behavior: none;
+}
+
+select option {
+  background: #383e33;
+  color: #edeae0;
+}
+
+/* A vízszintesen görgethető hőtérképhez — diszkrét görgetősáv. */
+.scroll-x {
+  overflow-x: auto;
+  scrollbar-color: #525a49 transparent;
+}
+
+/* Nyomtatás: a riportoldal így válik PDF-fé, korrekt magyar ékezetekkel és
+   vektoros diagrammal. A sötét háttér tintapazarlás lenne papíron. */
+@media print {
+  body {
+    background: #fff;
+    color: #111;
+  }
+  @page {
+    margin: 16mm;
+  }
+}
