@@ -34,8 +34,15 @@ type Cell = {
 }
 
 type CodeTally = { waveId: string; groupId: string; issued: number; used: number }
+type PendingCode = { waveId: string; groupId: string; code: string }
 
-type Payload = { waves: Wave[]; cells: Cell[]; codes: CodeTally[]; minGroupN: number }
+type Payload = {
+  waves: Wave[]
+  cells: Cell[]
+  codes: CodeTally[]
+  pendingCodes: PendingCode[]
+  minGroupN: number
+}
 
 function formatDate(iso: string) {
   return new Date(iso).toLocaleDateString('hu-HU', {
@@ -120,6 +127,7 @@ export default function EngagementAdminPage() {
               wave={w}
               cells={data.cells.filter((c) => c.waveId === w.id)}
               codes={data.codes.filter((c) => c.waveId === w.id)}
+              pendingCodes={data.pendingCodes.filter((c) => c.waveId === w.id)}
               groups={groups}
               byId={byId}
               minGroupN={data.minGroupN}
@@ -271,6 +279,7 @@ function WaveCard({
   wave,
   cells,
   codes,
+  pendingCodes,
   groups,
   byId,
   minGroupN,
@@ -280,6 +289,7 @@ function WaveCard({
   wave: Wave
   cells: Cell[]
   codes: CodeTally[]
+  pendingCodes: PendingCode[]
   groups: Group[]
   byId: Map<string, Group>
   minGroupN: number
@@ -338,6 +348,8 @@ function WaveCard({
           waveId={wave.id}
           groups={groups}
           restrictTo={wave.group_id}
+          pendingCodes={pendingCodes}
+          byId={byId}
           token={token}
           onGenerated={onChanged}
         />
@@ -369,22 +381,37 @@ function CodeGenerator({
   waveId,
   groups,
   restrictTo,
+  pendingCodes,
+  byId,
   token,
   onGenerated,
 }: {
   waveId: string
   groups: Group[]
   restrictTo: string | null
+  pendingCodes: PendingCode[]
+  byId: Map<string, Group>
   token: string
   onGenerated: () => void
 }) {
   const [groupId, setGroupId] = useState(restrictTo ?? '')
   const [count, setCount] = useState(10)
   const [busy, setBusy] = useState(false)
-  const [created, setCreated] = useState<string[]>([])
   const [error, setError] = useState('')
 
   const tree = useMemo(() => sortedGroupTree(groups), [groups])
+
+  // Csoportonként csoportosítva: több csoportnak is generálhat kódot ugyanabba
+  // a (csoport nélküli) hullámba, mindegyiket külön kell tudni kimásolni.
+  const pendingByGroup = useMemo(() => {
+    const map = new Map<string, string[]>()
+    for (const c of pendingCodes) {
+      const list = map.get(c.groupId)
+      if (list) list.push(c.code)
+      else map.set(c.groupId, [c.code])
+    }
+    return map
+  }, [pendingCodes])
 
   async function generate() {
     if (busy || !groupId) return
@@ -397,11 +424,10 @@ function CodeGenerator({
         body: JSON.stringify({ waveId, groupId, count }),
       })
       const payload = await res.json().catch(() => ({}))
-      // Részleges siker is előfordulhat: a route a már létrehozott kódokat a
-      // hibaüzenettel együtt visszaadja — ezeket akkor is ki kell írni, mert
-      // érvényesek, és különben elvesznének.
-      if (payload.codes?.length) setCreated(payload.codes as string[])
       if (!res.ok) setError(payload.error || 'Nem sikerült kódot generálni.')
+      // A friss kódok az onGenerated → load() hívás után a pendingCodes-ban
+      // jelennek meg, ugyanúgy, mint a korábban generáltak — nincs külön,
+      // ideiglenes állapot, ami elveszhetne egy navigálással.
       else onGenerated()
     } finally {
       setBusy(false)
@@ -453,29 +479,30 @@ function CodeGenerator({
 
       {error && <p className="text-clay text-[13px] mt-2.5">{error}</p>}
 
-      {created.length > 0 && (
-        <div className="mt-3">
-          <div className="flex items-center justify-between mb-1.5">
-            <p className="text-xs uppercase tracking-wider text-muted">
-              {created.length} kód — oszd ki őket
-            </p>
-            <button
-              onClick={() => navigator.clipboard?.writeText(created.join('\n'))}
-              className="flex items-center gap-1.5 text-[12px] text-muted hover:text-wheat transition-colors"
-            >
-              <Copy size={12} /> Másolás
-            </button>
-          </div>
-          {/* A kódok CSAK MOST láthatók: a lista sehol máshol nem kérdezhető le,
-              mert a kód → csoport összerendelés visszakérdezhetősége az
-              anonimitást gyengítené. Ezt ki is írjuk, hogy az admin ne
-              zárja be a lapot kimásolás előtt. */}
-          <p className="font-mono text-[13px] leading-relaxed break-all text-ink">
-            {created.join('  ')}
-          </p>
-          <p className="text-muted text-[11px] mt-1.5">
-            Ez a lista később nem hívható elő — mentsd ki most.
-          </p>
+      {pendingByGroup.size > 0 && (
+        <div className="mt-3 flex flex-col gap-3">
+          {[...pendingByGroup].map(([gId, list]) => (
+            <div key={gId}>
+              <div className="flex items-center justify-between mb-1.5">
+                <p className="text-xs uppercase tracking-wider text-muted">
+                  {groupPath(gId, byId) || '—'} · {list.length} ki nem osztott kód
+                </p>
+                <button
+                  onClick={() => navigator.clipboard?.writeText(list.join('\n'))}
+                  className="flex items-center gap-1.5 text-[12px] text-muted hover:text-wheat transition-colors"
+                >
+                  <Copy size={12} /> Másolás
+                </button>
+              </div>
+              {/* A kódok bármikor előhívhatók, amíg ki nem osztották (used_at
+                  null) őket — nem csak a generálás pillanatában. Ez nem sérti
+                  az anonimitást: az a beérkezett VÁLASZOKRA vonatkozik, nem a
+                  még ki sem osztott kódokra. */}
+              <p className="font-mono text-[13px] leading-relaxed break-all text-ink">
+                {list.join('  ')}
+              </p>
+            </div>
+          ))}
         </div>
       )}
     </div>

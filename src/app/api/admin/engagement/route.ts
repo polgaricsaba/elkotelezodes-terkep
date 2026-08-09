@@ -132,17 +132,33 @@ export async function GET(req: NextRequest) {
 
   // Kód-állás (kiosztott / felhasznált) — csak adminnak, mert ez a kitöltési
   // arány követéséhez kell, és a manager számára a nyers kódlista nem hasznos.
+  //
+  // A MÉG FEL NEM HASZNÁLT kódok szövegét is visszaadjuk (pendingCodes), nem
+  // csak a darabszámot. Ez NEM sérti az anonimitást: az anonimitás arra
+  // vonatkozik, hogy egy BEÉRKEZETT VÁLASZ ne legyen visszaköthető senkihez
+  // (ezért nincs rep_id/code_id a válaszsoron) — annak, hogy az admin lássa a
+  // saját maga által generált, még ki nem osztott kódokat, semmi köze ehhez.
+  // Korábban a UI csak a generálás pillanatában mutatta a kódokat, ami
+  // fölöslegesen szigorú volt: ha az admin elnavigált mentés előtt, a kódok
+  // a rendszerben megvoltak, csak nem fértek hozzá — ezt javítja ez a mező.
   let codes: { waveId: string; groupId: string; issued: number; used: number }[] = []
+  let pendingCodes: { waveId: string; groupId: string; code: string }[] = []
   if (user.role === 'admin') {
     const { data: codeRows } = await withRetry(() =>
-      db.from('att_eng_codes').select('wave_id, group_id, used_at')
+      db.from('att_eng_codes').select('wave_id, group_id, code, used_at')
     )
     const tally = new Map<string, { issued: number; used: number }>()
-    for (const c of (codeRows ?? []) as { wave_id: string; group_id: string; used_at: string | null }[]) {
+    for (const c of (codeRows ?? []) as {
+      wave_id: string
+      group_id: string
+      code: string
+      used_at: string | null
+    }[]) {
       const key = `${c.wave_id}|${c.group_id}`
       const acc = tally.get(key) ?? { issued: 0, used: 0 }
       acc.issued += 1
       if (c.used_at) acc.used += 1
+      else pendingCodes.push({ waveId: c.wave_id, groupId: c.group_id, code: c.code })
       tally.set(key, acc)
     }
     codes = [...tally].map(([key, v]) => {
@@ -155,6 +171,7 @@ export async function GET(req: NextRequest) {
     waves: waves ?? [],
     cells: aggregate((responses ?? []) as ResponseRow[]),
     codes,
+    pendingCodes,
     minGroupN: MIN_GROUP_N,
   })
 }
