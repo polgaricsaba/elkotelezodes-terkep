@@ -1,6 +1,6 @@
 'use client'
 import { useEffect, useMemo, useState, useCallback } from 'react'
-import { Loader2, Plus, Lock, Unlock, KeyRound, Copy, ShieldAlert } from 'lucide-react'
+import { Loader2, Plus, Lock, Unlock, KeyRound, Copy, ShieldAlert, Sparkles, RotateCw } from 'lucide-react'
 import { WideShell, Footer } from '@/components/Shell'
 import { AppHeader } from '@/components/AppHeader'
 import { useAppUser } from '@/lib/useAppUser'
@@ -363,10 +363,12 @@ function WaveCard({
             <GroupResult
               key={cell.groupId}
               cell={cell}
+              waveId={wave.id}
               kind={wave.kind}
               name={groupPath(cell.groupId, byId) || '—'}
               tally={codes.find((c) => c.groupId === cell.groupId)}
               minGroupN={minGroupN}
+              token={token}
             />
           ))}
         </div>
@@ -513,16 +515,20 @@ function CodeGenerator({
 
 function GroupResult({
   cell,
+  waveId,
   kind,
   name,
   tally,
   minGroupN,
+  token,
 }: {
   cell: Cell
+  waveId: string
   kind: 'alap' | 'pulzus'
   name: string
   tally?: CodeTally
   minGroupN: number
+  token: string
 }) {
   return (
     <div className="rounded-lg border border-line p-4">
@@ -567,8 +573,89 @@ function GroupResult({
               </ul>
             </div>
           )}
+
+          <NarrativeBox waveId={waveId} groupId={cell.groupId} token={token} />
         </>
       )}
+    </div>
+  )
+}
+
+/* ── AI-értékelés ─────────────────────────────────────────────────────────── */
+
+function NarrativeBox({
+  waveId,
+  groupId,
+  token,
+}: {
+  waveId: string
+  groupId: string
+  token: string
+}) {
+  const [text, setText] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function generate(force: boolean) {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      const res = await fetch('/api/admin/narrative', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ waveId, groupId, force }),
+      })
+      const payload = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setError(payload.error || 'Nem sikerült legenerálni az értékelést.')
+        return
+      }
+      setText(payload.narrative as string)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  if (!text) {
+    return (
+      <div className="mt-4">
+        <button
+          onClick={() => generate(false)}
+          disabled={busy}
+          className="flex items-center gap-2 rounded-lg border border-line px-3.5 py-2 text-[13px] text-muted hover:border-wheat hover:text-wheat transition-colors disabled:opacity-40"
+        >
+          {busy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
+          AI-értékelés generálása
+        </button>
+        {error && <p className="text-clay text-[13px] mt-2">{error}</p>}
+      </div>
+    )
+  }
+
+  return (
+    <div className="mt-4 rounded-lg border border-wheat/40 bg-bg p-4">
+      <div className="flex items-center justify-between mb-2.5">
+        <p className="flex items-center gap-1.5 text-xs uppercase tracking-wider text-wheat">
+          <Sparkles size={13} /> AI-értékelés
+        </p>
+        <button
+          onClick={() => generate(true)}
+          disabled={busy}
+          className="flex items-center gap-1.5 text-[12px] text-muted hover:text-wheat transition-colors disabled:opacity-40"
+        >
+          {busy ? <Loader2 size={12} className="animate-spin" /> : <RotateCw size={12} />}
+          Újragenerálás
+        </button>
+      </div>
+      <div className="flex flex-col gap-3">
+        {text.split(/\n\s*\n/).map((p, i) => (
+          <p key={i} className="text-[14px] leading-relaxed">
+            {p}
+          </p>
+        ))}
+      </div>
+      {error && <p className="text-clay text-[13px] mt-2">{error}</p>}
     </div>
   )
 }
