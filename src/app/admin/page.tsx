@@ -1,6 +1,17 @@
 'use client'
 import { useEffect, useMemo, useState, useCallback } from 'react'
-import { Loader2, Plus, Lock, Unlock, KeyRound, Copy, ShieldAlert, Sparkles, RotateCw } from 'lucide-react'
+import {
+  Loader2,
+  Plus,
+  Lock,
+  Unlock,
+  Copy,
+  Check,
+  Trash2,
+  ShieldAlert,
+  Sparkles,
+  RotateCw,
+} from 'lucide-react'
 import { WideShell, Footer } from '@/components/Shell'
 import { AppHeader } from '@/components/AppHeader'
 import { useAppUser } from '@/lib/useAppUser'
@@ -34,13 +45,20 @@ type Cell = {
 }
 
 type CodeTally = { waveId: string; groupId: string; issued: number; used: number }
-type PendingCode = { waveId: string; groupId: string; code: string }
+type CodeRow = {
+  id: string
+  waveId: string
+  groupId: string
+  code: string
+  usedAt: string | null
+  createdAt: string
+}
 
 type Payload = {
   waves: Wave[]
   cells: Cell[]
   codes: CodeTally[]
-  pendingCodes: PendingCode[]
+  allCodes: CodeRow[]
   minGroupN: number
 }
 
@@ -59,6 +77,11 @@ function formatDate(iso: string) {
  * engagement-válaszok névtelenek, egyéni sor nem is létezik. Amit az admin lát,
  * az mindig egy csoport adott mérési körben mutatott aggregátuma — és csak
  * akkor, ha elég válasz érkezett (anonimitási küszöb, lásd lib/engagement.ts).
+ *
+ * A kódkezelő UI (CodesTable, CodeGenerator) szándékosan az Attitűd-térkép
+ * /admin/kodok oldalával egyező felépítésű — táblázat, kattintható másolás
+ * pipa-visszajelzéssel, visszavonás gomb —, hogy ugyanaz a mintázat ismerős
+ * legyen mindkét appban.
  */
 export default function EngagementAdminPage() {
   const { user, token, loading: authLoading } = useAppUser('admin')
@@ -127,7 +150,7 @@ export default function EngagementAdminPage() {
               wave={w}
               cells={data.cells.filter((c) => c.waveId === w.id)}
               codes={data.codes.filter((c) => c.waveId === w.id)}
-              pendingCodes={data.pendingCodes.filter((c) => c.waveId === w.id)}
+              allCodes={data.allCodes.filter((c) => c.waveId === w.id)}
               groups={groups}
               byId={byId}
               minGroupN={data.minGroupN}
@@ -245,7 +268,7 @@ function NewWaveForm({
           <option value="">Minden csoport</option>
           {tree.map(({ group, depth }) => (
             <option key={group.id} value={group.id}>
-              {' '.repeat(depth * 3)}
+              {' '.repeat(depth * 3)}
               {group.name}
             </option>
           ))}
@@ -279,7 +302,7 @@ function WaveCard({
   wave,
   cells,
   codes,
-  pendingCodes,
+  allCodes,
   groups,
   byId,
   minGroupN,
@@ -289,7 +312,7 @@ function WaveCard({
   wave: Wave
   cells: Cell[]
   codes: CodeTally[]
-  pendingCodes: PendingCode[]
+  allCodes: CodeRow[]
   groups: Group[]
   byId: Map<string, Group>
   minGroupN: number
@@ -348,11 +371,13 @@ function WaveCard({
           waveId={wave.id}
           groups={groups}
           restrictTo={wave.group_id}
-          pendingCodes={pendingCodes}
-          byId={byId}
           token={token}
           onGenerated={onChanged}
         />
+      )}
+
+      {allCodes.length > 0 && (
+        <CodesTable codes={allCodes} byId={byId} token={token} onChanged={onChanged} />
       )}
 
       {cells.length === 0 ? (
@@ -383,16 +408,12 @@ function CodeGenerator({
   waveId,
   groups,
   restrictTo,
-  pendingCodes,
-  byId,
   token,
   onGenerated,
 }: {
   waveId: string
   groups: Group[]
   restrictTo: string | null
-  pendingCodes: PendingCode[]
-  byId: Map<string, Group>
   token: string
   onGenerated: () => void
 }) {
@@ -403,19 +424,8 @@ function CodeGenerator({
 
   const tree = useMemo(() => sortedGroupTree(groups), [groups])
 
-  // Csoportonként csoportosítva: több csoportnak is generálhat kódot ugyanabba
-  // a (csoport nélküli) hullámba, mindegyiket külön kell tudni kimásolni.
-  const pendingByGroup = useMemo(() => {
-    const map = new Map<string, string[]>()
-    for (const c of pendingCodes) {
-      const list = map.get(c.groupId)
-      if (list) list.push(c.code)
-      else map.set(c.groupId, [c.code])
-    }
-    return map
-  }, [pendingCodes])
-
-  async function generate() {
+  async function submit(e: React.FormEvent) {
+    e.preventDefault()
     if (busy || !groupId) return
     setBusy(true)
     setError('')
@@ -427,9 +437,8 @@ function CodeGenerator({
       })
       const payload = await res.json().catch(() => ({}))
       if (!res.ok) setError(payload.error || 'Nem sikerült kódot generálni.')
-      // A friss kódok az onGenerated → load() hívás után a pendingCodes-ban
-      // jelennek meg, ugyanúgy, mint a korábban generáltak — nincs külön,
-      // ideiglenes állapot, ami elveszhetne egy navigálással.
+      // A friss kódok az onGenerated → load() után a lenti táblázatban
+      // jelennek meg, ugyanúgy, mint a korábban generáltak.
       else onGenerated()
     } finally {
       setBusy(false)
@@ -437,76 +446,176 @@ function CodeGenerator({
   }
 
   return (
-    <div className="rounded-lg border border-line bg-bg p-3.5">
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="flex flex-col">
-          <label className="text-xs uppercase tracking-wider text-muted mb-1.5">Csoport</label>
-          <select
-            value={groupId}
-            onChange={(e) => setGroupId(e.target.value)}
-            disabled={!!restrictTo}
-            className="rounded-lg border border-line bg-surface px-3 py-2 text-[14px] text-ink outline-none focus:border-wheat disabled:opacity-60"
-          >
-            <option value="">Válassz…</option>
-            {tree.map(({ group, depth }) => (
-              <option key={group.id} value={group.id}>
-                {' '.repeat(depth * 3)}
-                {group.name}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        <div className="flex flex-col">
-          <label className="text-xs uppercase tracking-wider text-muted mb-1.5">Darab</label>
-          <input
-            type="number"
-            min={1}
-            max={200}
-            value={count}
-            onChange={(e) => setCount(Number(e.target.value))}
-            className="w-24 rounded-lg border border-line bg-surface px-3 py-2 text-[14px] text-ink outline-none focus:border-wheat"
-          />
-        </div>
-
-        <button
-          onClick={generate}
-          disabled={!groupId || busy}
-          className="flex items-center gap-2 rounded-lg border border-line px-3.5 py-2 text-[13px] text-muted hover:border-wheat hover:text-wheat transition-colors disabled:opacity-40"
+    <form
+      onSubmit={submit}
+      className="rounded-xl border border-line bg-surface p-4 mb-4 flex flex-nowrap items-end gap-3"
+    >
+      <div className="w-[220px] shrink-0">
+        <label className="text-xs uppercase tracking-wider text-muted mb-1.5 block" htmlFor="gcsoport">
+          Csoport
+        </label>
+        <select
+          id="gcsoport"
+          value={groupId}
+          onChange={(e) => setGroupId(e.target.value)}
+          disabled={!!restrictTo}
+          className="w-full rounded-lg border border-line bg-bg px-3.5 py-2.5 text-[15px] text-ink outline-none focus:border-wheat disabled:opacity-60"
         >
-          {busy ? <Loader2 size={14} className="animate-spin" /> : <KeyRound size={14} />}
-          Kódok generálása
-        </button>
+          <option value="">Válassz…</option>
+          {tree.map(({ group, depth }) => (
+            <option key={group.id} value={group.id}>
+              {'  '.repeat(depth)}
+              {group.name}
+            </option>
+          ))}
+        </select>
       </div>
 
-      {error && <p className="text-clay text-[13px] mt-2.5">{error}</p>}
+      <div className="w-24 shrink-0">
+        <label className="text-xs uppercase tracking-wider text-muted mb-1.5 block" htmlFor="darab">
+          Darab
+        </label>
+        <input
+          id="darab"
+          type="number"
+          min={1}
+          max={200}
+          value={count}
+          onChange={(e) => setCount(Number(e.target.value))}
+          className="w-full rounded-lg border border-line bg-bg px-3.5 py-2.5 text-[15px] text-ink outline-none focus:border-wheat"
+        />
+      </div>
 
-      {pendingByGroup.size > 0 && (
-        <div className="mt-3 flex flex-col gap-3">
-          {[...pendingByGroup].map(([gId, list]) => (
-            <div key={gId}>
-              <div className="flex items-center justify-between mb-1.5">
-                <p className="text-xs uppercase tracking-wider text-muted">
-                  {groupPath(gId, byId) || '—'} · {list.length} ki nem osztott kód
-                </p>
-                <button
-                  onClick={() => navigator.clipboard?.writeText(list.join('\n'))}
-                  className="flex items-center gap-1.5 text-[12px] text-muted hover:text-wheat transition-colors"
-                >
-                  <Copy size={12} /> Másolás
-                </button>
-              </div>
-              {/* A kódok bármikor előhívhatók, amíg ki nem osztották (used_at
-                  null) őket — nem csak a generálás pillanatában. Ez nem sérti
-                  az anonimitást: az a beérkezett VÁLASZOKRA vonatkozik, nem a
-                  még ki sem osztott kódokra. */}
-              <p className="font-mono text-[13px] leading-relaxed break-all text-ink">
-                {list.join('  ')}
-              </p>
-            </div>
-          ))}
-        </div>
-      )}
+      <button
+        type="submit"
+        disabled={!groupId || busy}
+        className="shrink-0 flex items-center gap-2 rounded-lg bg-wheat px-4 py-2.5 text-[14px] font-semibold text-onwheat disabled:opacity-40"
+      >
+        {busy ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
+        Kódok generálása
+      </button>
+
+      {error && <p className="w-full text-clay text-[13px]">{error}</p>}
+    </form>
+  )
+}
+
+/* ── Kódok táblázata ──────────────────────────────────────────────────────── */
+
+function CodesTable({
+  codes,
+  byId,
+  token,
+  onChanged,
+}: {
+  codes: CodeRow[]
+  byId: Map<string, Group>
+  token: string
+  onChanged: () => void
+}) {
+  const [copied, setCopied] = useState<string | null>(null)
+  const [busyId, setBusyId] = useState<string | null>(null)
+  const [error, setError] = useState('')
+
+  async function copy(code: string) {
+    try {
+      await navigator.clipboard.writeText(code)
+      setCopied(code)
+      setTimeout(() => setCopied((c) => (c === code ? null : c)), 1800)
+    } catch {
+      setError('A böngésző nem engedte a vágólapra másolást. Jelöld ki kézzel.')
+    }
+  }
+
+  async function revoke(id: string) {
+    setBusyId(id)
+    setError('')
+    try {
+      const res = await fetch(`/api/admin/engagement?codeId=${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${token}` },
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) throw new Error(data.error || 'Nem sikerült visszavonni.')
+      onChanged()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Nem sikerült visszavonni.')
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  const used = codes.filter((c) => c.usedAt).length
+
+  return (
+    <div className="mb-5">
+      <p className="text-muted text-xs mb-2">
+        {codes.length} kiadott kód · {used} felhasználva
+        {codes.length > 0 && ` (${Math.round((used / codes.length) * 100)}%)`}
+      </p>
+
+      {error && <p className="text-clay text-sm mb-2">{error}</p>}
+
+      <div className="scroll-x rounded-xl border border-line bg-bg">
+        <table className="w-full min-w-[560px] text-[13px]">
+          <thead>
+            <tr className="text-left text-[11px] uppercase tracking-wider text-muted">
+              <th className="px-4 py-3 font-normal">Csoport</th>
+              <th className="px-4 py-3 font-normal">Kód</th>
+              <th className="px-4 py-3 font-normal">Státusz</th>
+              <th className="px-4 py-3 font-normal">Generálva</th>
+              <th className="px-4 py-3 font-normal text-right">Művelet</th>
+            </tr>
+          </thead>
+          <tbody>
+            {codes.map((c) => (
+              <tr key={c.id} className="border-t border-line">
+                <td className="px-4 py-3 text-muted">{groupPath(c.groupId, byId) || '—'}</td>
+                <td className="px-4 py-3">
+                  <button
+                    onClick={() => copy(c.code)}
+                    title="Kód másolása"
+                    className="inline-flex items-center gap-2 font-mono tracking-[0.15em] hover:text-wheat transition-colors"
+                  >
+                    {c.code}
+                    {copied === c.code ? (
+                      <Check size={13} className="text-sage" />
+                    ) : (
+                      <Copy size={13} className="text-muted" />
+                    )}
+                  </button>
+                </td>
+                <td className="px-4 py-3">
+                  {c.usedAt ? (
+                    <span className="text-muted">
+                      felhasználva · {new Date(c.usedAt).toLocaleDateString('hu-HU')}
+                    </span>
+                  ) : (
+                    <span className="text-wheat">vár rá</span>
+                  )}
+                </td>
+                <td className="px-4 py-3 text-muted font-mono text-[12px]">
+                  {new Date(c.createdAt).toLocaleDateString('hu-HU')}
+                </td>
+                <td className="px-4 py-3">
+                  <div className="flex items-center justify-end gap-1.5">
+                    {!c.usedAt && (
+                      <button
+                        onClick={() => revoke(c.id)}
+                        disabled={busyId === c.id}
+                        title="Kód visszavonása"
+                        className="rounded-md border border-line p-1.5 text-muted hover:border-clay hover:text-clay transition-colors disabled:opacity-40"
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   )
 }

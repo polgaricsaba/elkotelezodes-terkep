@@ -130,36 +130,53 @@ export async function GET(req: NextRequest) {
   const { data: responses, error: respErr } = await withRetry(() => responseQuery)
   if (respErr) return Response.json({ error: 'Nem sikerült betölteni a válaszokat.' }, { status: 503 })
 
-  // Kód-állás (kiosztott / felhasznált) — csak adminnak, mert ez a kitöltési
-  // arány követéséhez kell, és a manager számára a nyers kódlista nem hasznos.
+  // Kód-állás — csak adminnak, mert a manager számára a nyers kódlista nem
+  // hasznos, csak az összesített aggregátum.
   //
-  // A MÉG FEL NEM HASZNÁLT kódok szövegét is visszaadjuk (pendingCodes), nem
-  // csak a darabszámot. Ez NEM sérti az anonimitást: az anonimitás arra
-  // vonatkozik, hogy egy BEÉRKEZETT VÁLASZ ne legyen visszaköthető senkihez
-  // (ezért nincs rep_id/code_id a válaszsoron) — annak, hogy az admin lássa a
-  // saját maga által generált, még ki nem osztott kódokat, semmi köze ehhez.
-  // Korábban a UI csak a generálás pillanatában mutatta a kódokat, ami
-  // fölöslegesen szigorú volt: ha az admin elnavigált mentés előtt, a kódok
-  // a rendszerben megvoltak, csak nem fértek hozzá — ezt javítja ez a mező.
+  // A TELJES kódlistát (allCodes) is visszaadjuk, nem csak a darabszámot. Ez
+  // NEM sérti az anonimitást: az anonimitás arra vonatkozik, hogy egy
+  // BEÉRKEZETT VÁLASZ ne legyen visszaköthető senkihez (ezért nincs
+  // rep_id/code_id a válaszsoron) — annak, hogy az admin lássa a saját maga
+  // által generált kódokat (kiosztásra vagy már felhasználva), semmi köze
+  // ehhez. Az Attitűd-térkép kódkezelőjével egyező táblázatos nézethez kell.
   let codes: { waveId: string; groupId: string; issued: number; used: number }[] = []
-  let pendingCodes: { waveId: string; groupId: string; code: string }[] = []
+  let allCodes: {
+    id: string
+    waveId: string
+    groupId: string
+    code: string
+    usedAt: string | null
+    createdAt: string
+  }[] = []
   if (user.role === 'admin') {
     const { data: codeRows } = await withRetry(() =>
-      db.from('att_eng_codes').select('wave_id, group_id, code, used_at')
+      db
+        .from('att_eng_codes')
+        .select('id, wave_id, group_id, code, used_at, created_at')
+        .order('created_at', { ascending: false })
     )
     const tally = new Map<string, { issued: number; used: number }>()
     for (const c of (codeRows ?? []) as {
+      id: string
       wave_id: string
       group_id: string
       code: string
       used_at: string | null
+      created_at: string
     }[]) {
       const key = `${c.wave_id}|${c.group_id}`
       const acc = tally.get(key) ?? { issued: 0, used: 0 }
       acc.issued += 1
       if (c.used_at) acc.used += 1
-      else pendingCodes.push({ waveId: c.wave_id, groupId: c.group_id, code: c.code })
       tally.set(key, acc)
+      allCodes.push({
+        id: c.id,
+        waveId: c.wave_id,
+        groupId: c.group_id,
+        code: c.code,
+        usedAt: c.used_at,
+        createdAt: c.created_at,
+      })
     }
     codes = [...tally].map(([key, v]) => {
       const [waveId, groupId] = key.split('|')
@@ -171,7 +188,7 @@ export async function GET(req: NextRequest) {
     waves: waves ?? [],
     cells: aggregate((responses ?? []) as ResponseRow[]),
     codes,
-    pendingCodes,
+    allCodes,
     minGroupN: MIN_GROUP_N,
   })
 }
@@ -221,18 +238,20 @@ export async function POST(req: NextRequest) {
     // Egyesével, mert a kód egyedi: egy ütközés így csak azt az egy kódot
     // dobja el, nem az egész köteget. Ütközés gyakorlatilag kizárt
     // (31^8 ≈ 8·10^11), de a `code` oszlop egyedi, ezért hibát adna a semmiért.
-    const created: string[] = []
+    const created: { id: string; code: string }[] = []
     for (let i = 0; i < count; i++) {
       let ok = false
       for (let attempt = 0; attempt < 5 && !ok; attempt++) {
         const code = makeCode()
-        const { error } = await db
+        const { data: row, error } = await db
           .from('att_eng_codes')
           .insert({ code, wave_id: waveId, group_id: groupId })
-        if (!error) {
-          created.push(code)
+          .select('id, code')
+          .single()
+        if (!error && row) {
+          created.push(row)
           ok = true
-        } else if (error.code !== '23505') {
+        } else if (error?.code !== '23505') {
           // Nem ütközés, hanem valódi hiba — a már létrehozott kódok
           // érvényesek maradnak, ezért visszaadjuk őket a hibával együtt.
           return Response.json(
@@ -300,4 +319,34 @@ export async function PATCH(req: NextRequest) {
 
   if (error) return Response.json({ error: 'Nem sikerült módosítani a mérést.' }, { status: 503 })
   return Response.json(data)
+}
+
+/**
+ * DELETE ?codeId=... — még fel nem használt kód visszavonása.
+ *
+ * Ugyanaz a minta, mint az attitud-terkep /api/admin/codes DELETE-jénél: a
+ * már felhasznált kódot nem engedjük törölni, mert az válasz(oka)t hordozó
+ * hullám+csoport párra hivatkozik, aminek a nyoma elveszne.
+ */
+export async function DELETE(req: NextRequest) {
+  const admin = await requireAdmin(req)
+  if (!admin) return unauthorized()
+
+  const codeId = new URL(req.url).searchParams.get('codeId')
+  if (!codeId) return Response.json({ error: 'Hiányzik az azonosító.' }, { status: 400 })
+
+  const { data, error } = await withRetry(() =>
+    serviceClient()
+      .from('att_eng_codes')
+      .delete()
+      .eq('id', codeId)
+      .is('used_at', null)
+      .select('id')
+  )
+
+  if (error) return Response.json({ error: 'Nem sikerült visszavonni.' }, { status: 503 })
+  if (!data?.length) {
+    return Response.json({ error: 'Ez a kód már felhasznált, nem vonható vissza.' }, { status: 409 })
+  }
+  return Response.json({ ok: true })
 }
